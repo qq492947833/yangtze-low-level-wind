@@ -1,6 +1,6 @@
 # Regional-mean expected gradients
 
-Fig. 13 attributes the first-stage physical wind forecast to its three surface inputs. Fig. S20 attributes the second-stage residual correction to its twelve inputs. The forward function converts each output to physical units and averages over the fixed rectangular model domain. For each output and predictor, sum the signed attributions over six lags and all input cells before taking the absolute value. The plotting notebook averages these magnitudes over the 100 samples and six leads and normalizes across predictors for that output.
+Fig. 7 attributes the first-stage physical wind forecast to its three surface inputs. Fig. 8 attributes the second-stage residual correction to its twelve inputs. The forward function converts each output to physical units and averages over the fixed rectangular model domain. For each output and predictor, sum the signed attributions over six lags and all input cells before taking the absolute value. The plotting notebook averages these magnitudes over the 100 samples and six leads and normalizes across predictors for that output.
 
 Run the following steps with the model weights and scalers from the same training run. All paths below are examples. Set `YANGTZE_MODEL_DIR`, `YANGTZE_DATA_DIR`, `YANGTZE_RESULTS_DIR` and `YANGTZE_DEVICE` before running the commands from this directory.
 
