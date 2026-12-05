@@ -59,7 +59,7 @@ Each figure number links to the manuscript PNG. The source column identifies the
 
 | Figure | Description | Source script, notebook or editable file | Preparation or model |
 | --- | --- | --- | --- |
-| [Fig. 1](figures/main/Fig_01.png) | Two-stage forecasting framework | [Fig_01_Framework_ASOC_Editable_v2.pptx](figures/main/Fig_01_Framework_ASOC_Editable_v2.pptx) · Editable slide 1 | [two_stage.ipynb](models/two_stage.ipynb) |
+| [Fig. 1](figures/main/Fig_01.png) | Overall workflow showing backbone selection, two-stage wind forecasting, reference forecasts and the matched ZWD experiment. | [Fig_01_Framework_ASOC_Editable_v2.pptx](figures/main/Fig_01_Framework_ASOC_Editable_v2.pptx) · Editable slide 1 · [TIFF](figures/main/Fig_01.tiff) | [two_stage.ipynb](models/two_stage.ipynb) |
 | [Fig. 2](figures/main/Fig_02.png) | Seven backbones by lead, R and RMSPE | [Fig5_S1_backbone_skill.ipynb](figures/Fig5_S1_backbone_skill.ipynb) · Cell 2, `MAIN_BAR_PNG` → `Fig_backbone_R_RMSPE_bar_best` | [prepare_Fig5_S1_backbone_scores.ipynb](figures/prepare_Fig5_S1_backbone_scores.ipynb) |
 | [Fig. 3](figures/main/Fig_03.png) | Direct6, Direct11 and two-stage forecasts | [FigS24_Direct6_Direct11_TwoStage.ipynb](figures/FigS24_Direct6_Direct11_TwoStage.ipynb) · Cells 6–7, `plot_comparison` and `save_comparison` → `FigS24` | [direct11_worker.py](direct11/direct11_worker.py) |
 | [Fig. 4](figures/main/Fig_04.png) | Spatial RMSPE reduction relative to Direct6 | [Fig6_S8_residual_maps.py](figures/Fig6_S8_residual_maps.py) · `draw_six_panel_map` with `delta_rmspe_map` → `Fig_residual_vs_baseline_delta_RMSPE_1to6h` | [prepare_Fig6_S8_residual_scores.ipynb](figures/prepare_Fig6_S8_residual_scores.ipynb) |
