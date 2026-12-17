@@ -3,8 +3,20 @@ from pathlib import Path
 import os, hashlib, json, sys, contextlib, datetime, uuid
 from filelock import FileLock
 
-ROOT = Path(os.getenv("YANGTZE_WORK_DIR", "./work")).resolve() / "direct11"
-FINAL = Path(os.getenv("YANGTZE_RESULTS_DIR", "./results")).resolve() / "direct11h_single_stage"
+# Opt in explicitly. Only the Direct11 inputs and the reference observations are shared.
+_mode = os.getenv("YANGTZE_DIRECT11_PM", "0")
+if _mode not in ("0", "1"):
+    raise ValueError("YANGTZE_DIRECT11_PM must be 0 (Direct11) or 1 (Direct11_PM)")
+PM = _mode == "1"
+MODEL_NAME = "Direct11_PM" if PM else "Direct11"
+ORIGINAL_ROOT = Path(os.getenv("YANGTZE_WORK_DIR", "./work")).resolve() / "direct11"
+ORIGINAL_FINAL = Path(os.getenv("YANGTZE_RESULTS_DIR", "./results")).resolve() / "direct11h_single_stage"
+DATA_ROOT = ORIGINAL_ROOT
+ROOT = ORIGINAL_ROOT.with_name("direct11_pm") if PM else ORIGINAL_ROOT
+FINAL = ORIGINAL_FINAL.with_name("direct11_pm") if PM else ORIGINAL_FINAL
+if PM and (ROOT.resolve() == ORIGINAL_ROOT.resolve() or FINAL.resolve() == ORIGINAL_FINAL.resolve()):
+    raise ValueError("PM paths must be separate from Direct11")
+
 def lock(path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -16,9 +28,12 @@ def frozen():
                        cudnn_allow_tf32=True, cudnn_benchmark=False, cudnn_deterministic=False),
                    training=dict(effective_batch=500,learning_rate=0.0001,max_epochs=5000,patience=100,optimizer="Adam"),
                    seeds={str(h):dict(training_seed=25,historical_match="unknown") for h in range(1,7)})
+    if PM:
+        science["model_name"] = MODEL_NAME
+        science["model_config_sha256"] = sha(ROOT/"config/model_config.json")
     fingerprint = hashlib.sha256(json.dumps([science, {p.name: sha(p) for p in sorted(here.glob("*.py"))},
-                                   sha(ROOT/"provenance/DATA_MANIFEST.json")],sort_keys=True).encode()).hexdigest()
-    return dict(task_id="direct11-release", frozen_science_sha=fingerprint), science
+                                   sha(DATA_ROOT/"provenance/DATA_MANIFEST.json")],sort_keys=True).encode()).hexdigest()
+    return dict(task_id="direct11-pm-release" if PM else "direct11-release", frozen_science_sha=fingerprint), science
 
 def stamp():return datetime.datetime.now(datetime.timezone.utc).isoformat()
 def read(path):return json.loads(Path(path).read_text('utf-8-sig'))

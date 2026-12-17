@@ -4,11 +4,11 @@ import os
 from contextlib import ExitStack
 import numpy as np
 import netCDF4 as nc
-from direct11_common import ROOT, read, atomic, identity, assert_identity, sha, stamp, lock
+from direct11_common import DATA_ROOT, read, atomic, identity, assert_identity, sha, stamp, lock
 RAW=Path(os.environ.get("YANGTZE_DATA_DIR","./data")).resolve()
 SURFACE=[("Surface-pressure.nc","sp"),("2m-temperature.nc","t2m"),("2m-dewpoint-temperature.nc","d2m")]
 WINDS=[(f"{name}-{level}hpa.nc",var) for name,var in [("U-component-of-wind","u"),("V-component-of-wind","v"),("Vertical-velocity","w")] for level in [850,925,1000]]
-CACHE=ROOT/"cache"; PROV=ROOT/"provenance"
+CACHE=DATA_ROOT/"cache"; PROV=DATA_ROOT/"provenance"
 
 def raw_times(ds):
     v=ds.variables["time"]

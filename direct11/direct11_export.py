@@ -1,4 +1,4 @@
-"""Export one frozen Direct11 model and independently read back both physical fields."""
+"""Export a frozen Direct11 or Direct11_PM model and independently read back both physical fields."""
 from pathlib import Path
 import gc
 import hashlib
@@ -179,8 +179,10 @@ def validate_staged(paths, data, coord, directory, issues, chunks, lead, attrs, 
                     'forecast metadata changed')
             require(ds['forecast_period'].units == 'hours' and ds['forecast_period'].dimensions==()
                     and ds.downstream_w_scale == ds['w'].downstream_w_scale == 1, 'units changed')
-            for k,v in attrs.items():
-                require(ds.getncattr(k)==v, 'source metadata changed: '+k)
+            # Reused Direct11 truth retains its own model and training metadata.
+            if not common.PM or kind == 'prediction':
+                for k,v in attrs.items():
+                    require(ds.getncattr(k)==v, 'source metadata changed: '+k)
             for field, std, unit in FIELDS:
                 v=ds[field]
                 require(v.dimensions == DIMS and v.dtype == np.dtype('float64') and v.units == unit
@@ -261,8 +263,17 @@ def export(lead, device, physical_gpu=None):
     common.FINAL.mkdir(parents=True,exist_ok=True)
     instance = common.ROOT/'instances'/('lead_'+str(lead))
     done = instance/'COMPLETION.json'
-    name = 'Direct11_'+str(lead)+'hour_'
-    destinations = {'prediction':common.FINAL/(name+'predicty.nc'), 'truth':common.FINAL/(name+'testy.nc')}
+    name = f'{common.MODEL_NAME}_{lead}hour_'
+    truth = common.FINAL/(name+'testy.nc')
+    if common.PM:
+        old = common.read(common.ORIGINAL_ROOT/'instances'/f'lead_{lead}'/'COMPLETION.json')
+        require(old['lead'] == lead and old['status'] == 'PASS_FINAL_NC_READBACK'
+                and old['verification']['raw_truth_exact'], 'original truth not accepted')
+        truth_record, = [a for a in old['artifacts'] if a['role'] == 'truth']
+        truth = common.ORIGINAL_FINAL/f'Direct11_{lead}hour_testy.nc'
+        require(Path(truth_record['path']) == truth, 'wrong Direct11 truth for this lead')
+        common.assert_identity(truth_record, True)
+    destinations = {'prediction':common.FINAL/(name+'predicty.nc'), 'truth':truth}
     with common.lock(instance/'export.lock'):
         training = instance/'TRAINING_COMPLETION.json'
         trained = common.read(training)
@@ -288,13 +299,19 @@ def export(lead, device, physical_gpu=None):
                    selected_model_sha256=selected['sha256'], selected_epoch=int(trained['selected_epoch']),
                    selected_validation_mse=float(trained['selected_validation_mse']),stop_reason=trained['stop_reason'],
                    best_epoch=int(trained['best_epoch']), training_receipt_sha256=common.sha(training),
-                   data_manifest_sha256=common.sha(common.ROOT/'provenance/DATA_MANIFEST.json'),
+                   data_manifest_sha256=common.sha(common.DATA_ROOT/'provenance/DATA_MANIFEST.json'),
                    inference_precision=json.dumps(precision,sort_keys=True), inference_mode='eval, FP32, no autocast',
                    input_layout='historical channels-last frame storage, logical N,T,C,H,W',
                    task_id=cfg['task_id'], exporter_sha256=common.sha(Path(__file__)),
                    truth_source='original decoded ERA5 pressure-level U, V and vertical velocity',
                    physical_omega_conversion='prediction: inverse training-label normalization, float32 stored field, x -10 once; truth: raw ERA5 omega',
                    test_membership='original historical Stage 1 test target times')
+        if common.PM:
+            config_sha = common.sha(common.ROOT/'config/model_config.json')
+            require(trained['model_name'] == common.MODEL_NAME and
+                    trained['model_config_sha256'] == config_sha, 'PM training configuration mismatch')
+            attrs.update(model_name=common.MODEL_NAME, model_config_sha256=config_sha,
+                         reused_truth_sha256=truth_record['sha256'])
         key=hashlib.sha256(json.dumps(attrs,sort_keys=True).encode()).hexdigest()
         directory=instance/'export_work'
         directory.mkdir(exist_ok=True)
@@ -305,20 +322,27 @@ def export(lead, device, physical_gpu=None):
         if device=='cuda:0':
             torch.cuda.empty_cache()
         staged={kind:directory / dst.name for kind,dst in destinations.items()}
+        if common.PM:
+            staged['truth'] = truth
         for kind,path in staged.items():
+            if common.PM and kind == 'truth':
+                continue
             if not path.exists():
                 write_staged(directory,path,data,coord,chunks,issues,lead,attrs,kind)
         audit=validate_staged(staged,data,coord,directory,issues,chunks,lead,attrs,selected,device,batch)
         common.assert_identity(selected,True)
         require(common.sha(training)==attrs['training_receipt_sha256'], 'training receipt changed during export')
         digests={kind:common.sha(path) for kind,path in staged.items()}
+        if common.PM:
+            require(digests['truth'] == truth_record['sha256'], 'reused truth changed during export')
         # Precheck both final names before publishing either member of a pair.
         for kind,target in destinations.items():
             if target.exists():
                 require(common.sha(target)==digests[kind], 'existing formal output differs: '+str(target))
         artifacts=[]
         for kind,target in destinations.items():
-            publish(staged[kind],target,digests[kind])
+            if not common.PM or kind != 'truth':
+                publish(staged[kind],target,digests[kind])
             item=common.identity(target)
             item.update(sha256=digests[kind],role=kind)
             artifacts.append(item)

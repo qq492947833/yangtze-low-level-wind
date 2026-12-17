@@ -13,6 +13,7 @@ The evaluation compares seven backbones, tests residual correction against Direc
 | Direct forecasts | [Direct6 at 1 h](models/direct6_1h.ipynb) and the corresponding lead-specific notebooks in [models](models/). The same directory contains the other six backbones. |
 | Residual correction | [Two-stage notebook](models/two_stage.ipynb). Select the lead and use the matching first-stage checkpoint. |
 | Equal-history comparison | [Direct11 data preparation](direct11/direct11_data.py), [training and export](direct11/direct11_worker.py) and [comparison](direct11/direct11_compare.py). |
+| Parameter-matched comparison | [Direct11_PM, training and paired evaluation](#direct11_pm-and-table-s10) · [Table S10 and Supplementary Data 1](#supplementary-data-1-and-table-s10-export) |
 | Ridge regression and persistence | [Local ridge regression](experiments/ridge/run_ridge.py) and [baseline scores](figures/prepare_Fig7_S13_baseline_scores.ipynb). Persistence uses the wind at initialization. |
 | Attribution | [Stagewise Expected Gradients](experiments/attribution/README.md) and [aggregation by input channel](experiments/attribution/assemble_importance.py). |
 | Paired ZWD experiment | [Preparation](experiments/zwd/prepare_zwd.py), [training](experiments/zwd/train_zwd.py) and [paired comparison](experiments/zwd/compare_zwd.py). |
@@ -50,6 +51,56 @@ python direct11_worker.py export --lead 1
 Repeat training and export for leads 2–6. Once the direct and residual forecasts are available, `python direct11_compare.py run` produces paired summaries on the common times selected by that program.
 
 For Fig. 3, use the 42,070 hourly targets from 15 March 2019 at 02:00 UTC through 31 December 2023 at 23:00 UTC. To read existing component-by-level score tables, set `SOURCE = "tables"` in the comparison notebook and point `YANGTZE_SCORE_DIR` to the tables. The notebook also supports scoring prediction files against ERA5.
+
+### Direct11_PM and Table S10
+
+Direct11_PM tests whether the two-stage model retains a forecast advantage when a single-stage model has the same surface history and nearly the same number of parameters. Each lead from 1 to 6 h has its own model. Counts below are per lead.
+
+| Model | Architecture | Parameters |
+| --- | --- | ---: |
+| Direct11 | One 11 h DA-TransUNet, base width 16 and feed-forward width 128 | 3,277,125 |
+| Direct11_PM | One 11 h DA-TransUNet, base width 22 and feed-forward width 328 | 6,553,883 |
+| TwoStage | Direct6 (3,272,800) plus a residual network (3,274,240), with an effective 11 h history | 6,547,040 |
+
+[Parameter matching](direct11/pm_parameters.py) counts both networks once, including the fixed first stage. It constructs networks on the CPU from input shapes without loading weights or evaluating forecast skill. It searches base widths 17–32 at feed-forward width 128. If the smallest absolute relative gap exceeds 1%, it fixes the closest width below the target count and searches feed-forward widths 128–512 in steps of 8. Ties favor a count at or above the target, then smaller widths. The selected model exceeds the target by 6,843 parameters (0.105%). The candidate list, match report and locked model configuration go to `YANGTZE_WORK_DIR/direct11_pm/config/`.
+
+**Inputs.** Start in [direct11](direct11/) with the same four directory variables as above. Reuse the Direct11 cache, selected models, training and export receipts, and native prediction and reference files for all six leads. The original Direct11 run uses `YANGTZE_DIRECT11_PM=0` (the default). Keep its `YANGTZE_WORK_DIR/direct11/` and `YANGTZE_RESULTS_DIR/direct11h_single_stage/` directories in place. The two-stage inputs come from [two_stage.ipynb](models/two_stage.ipynb). For each lead `h`, supply `DA_TransUNet_{h}_24year_changjiang_residual_run.json` in `YANGTZE_MODEL_DIR` and the corrected fields `da_transunet_predicty_{u,v,w}_{h}_24year_changjiang_residual.nc` in `YANGTZE_RESULTS_DIR`. The latter contain the full forecast after residual correction.
+
+**Training and export.** The [model constructor](direct11/direct11_model.py) uses the same [architecture](direct11/architecture.py) and [Direct11 samples](direct11/direct11_data.py). Each sample contains 11 hourly fields of sp, t2m and d2m through initialization, with nine outputs on a 49 × 73 grid. The [training worker](direct11/direct11_worker.py) uses seed 25 for each lead, FP32, Adam, a learning rate of 0.0001 and an effective batch of 500. The six study runs used microbatches of 128 with sample-weighted gradient accumulation. Each validation batch, including the last partial batch, contributes equally to validation MSE. Early stopping restores the best validation checkpoint after 100 successive epochs above the best loss. A tie refreshes the checkpoint. All six study runs stopped early. A run that reaches the 5,000-epoch cap without triggering early stopping retains the last weights.
+
+Run the following in a shell with CUDA available to train the six PM models. Set `CUDA_VISIBLE_DEVICES` to select the device. Reissuing a training command resumes that lead from its saved state when the code and configuration are unchanged.
+
+```sh
+export YANGTZE_DIRECT11_PM=1
+export DIRECT11_MICROBATCH=128
+python pm_parameters.py || exit 1
+for h in 1 2 3 4 5 6; do
+    python direct11_worker.py train --lead "$h" || exit 1
+    python direct11_worker.py export --lead "$h" || exit 1
+done
+python direct11_compare.py run
+```
+
+The [exporter](direct11/direct11_export.py) writes `Direct11_PM_{h}hour_predicty.nc` under `YANGTZE_RESULTS_DIR/direct11_pm/` and reuses `Direct11_{h}hour_testy.nc` read-only. The [comparison](direct11/direct11_compare.py) writes `Direct11_PM_comparison_metrics.nc` and `Direct11_PM_comparison_summary.csv` to the PM results directory. Keep the corresponding comparison cache in `YANGTZE_WORK_DIR/direct11_pm/comparison/` for table generation. Reset `YANGTZE_DIRECT11_PM=0` before returning to the original Fig. 3 workflow.
+
+**Paired evaluation.** For the 42,070 common target hours, score each grid point over time using the same ERA5 observations and finite support, then average over valid grid points. Use candidate minus control for R and control minus candidate for RMSPE, RMSE and MAE. Positive gains favor the candidate. RMSPE uses the fixed reference range for each grid point. The three pairs are TwoStage vs Direct11_PM, Direct11_PM vs Direct11, and TwoStage vs Direct11. All models and leads share the same 1,000 draws of non-overlapping 72 h target-time blocks, including the short final block. For Table S10, average equally over the three levels and six leads within each draw before taking the 2.5th and 97.5th percentiles. These intervals describe test-period uncertainty for the fitted models.
+
+### Supplementary Data 1 and Table S10 export
+
+[pm_tables.py](direct11/pm_tables.py) reads the completed PM comparison, saved draws and training records. Supply the 378-row `Supplement_table` from [the seven-backbone score preparation notebook](figures/prepare_Fig5_S1_backbone_scores.ipynb) (`Supplementary_backbone_metrics_detailed.xlsx`), or a copy of Supplementary Data 1 with this sheet. Only that sheet's values are read. Choose a new output directory for each export. Omit `--backbones` in either command below to produce Table S10 without building the workbook.
+
+```sh
+export YANGTZE_DIRECT11_PM=1
+python pm_tables.py --backbones /path/to/Supplementary_backbone_metrics_detailed.xlsx --out /path/to/new_tables
+```
+
+The export produces three source CSVs, `Table_S10.csv` and a new `Supplementary_Data_1.xlsx`. Table S10 and `PM_Summary` report TwoStage gains over Direct11_PM for R and RMSPE, with paired 95% intervals to six decimal places. `PM_Parameters` lists the model sizes and history lengths. `PM_Metrics` contains the detailed scores and equal-weight summaries. `PM_Differences` and `PM_Bootstrap` contain the same paired estimates and intervals, as in the submitted workbook.
+
+To package existing comparison tables directly, put `parameter_and_training_summary.csv`, `metrics_by_lead_component_level.csv` and `paired_differences_95CI.csv` in one directory. This route reads the CSVs and the backbone sheet without training, scoring or resampling.
+
+```sh
+python pm_tables.py --tables-from /path/to/csvs --backbones /path/to/Supplementary_Data_1.xlsx --out /path/to/new_package
+```
 
 ## Figure-to-code index
 

@@ -1,4 +1,4 @@
-"""Matched Direct6, Direct11, TwoStage metrics on the six-lead native target intersection."""
+"""Six-lead paired comparison for Fig. 3 or, with YANGTZE_DIRECT11_PM=1, Table S10."""
 from __future__ import annotations
 
 import argparse
@@ -10,17 +10,22 @@ import uuid
 from contextlib import ExitStack
 from pathlib import Path
 
-from direct11_common import ROOT, FINAL, atomic, identity, lock, read, sha, stamp
+from direct11_common import (ROOT, FINAL, DATA_ROOT, ORIGINAL_ROOT, ORIGINAL_FINAL,
+                             PM, MODEL_NAME, atomic, identity, lock, read, sha, stamp)
 import netCDF4 as nc
 import numpy as np
 
-MODELS = ("Direct6", "Direct11", "TwoStage")
+MODELS = ("Direct11", "Direct11_PM", "TwoStage") if PM else ("Direct6", "Direct11", "TwoStage")
+ROLES = ("direct11", "pm", "twostage") if PM else ("stage1_aux", "direct11", "twostage")
 METRICS = ("R", "RMSE", "MAE", "RMSPE")
 COMPONENTS = ("u", "v", "omega")
 LEVELS = (850, 925, 1000)
-PAIRS = ((1, 0), (2, 0), (2, 1))
+PAIRS = ((2, 1), (1, 0), (2, 0)) if PM else ((1, 0), (2, 0), (2, 1))
 SIGNS = np.array([1., -1., -1., -1.])
 WORK = ROOT / "comparison"
+NC_PATH = (WORK / "grid_metrics" if PM else WORK) / f"{MODEL_NAME}_comparison_metrics.nc"
+CSV_PATH = WORK / f"{MODEL_NAME}_comparison_summary.csv"
+MODEL_DIR = Path(os.getenv("YANGTZE_MODEL_DIR", Path(__file__).resolve().parents[1] / "model")).resolve()
 BLOCK = 72
 NREP = 1000
 SEED_BASE = 20261025
@@ -168,15 +173,74 @@ def check_file(rec):
     return p
 
 
+def direct_record(h, wide, science_sha, manifest_sha):
+    """Bind a prediction and its shared reference to the accepted per-lead model."""
+    root = ROOT if wide else ORIGINAL_ROOT
+    life = root / "instances" / f"lead_{h}"
+    trainfile, donefile = life / "TRAINING_COMPLETION.json", life / "COMPLETION.json"
+    train, done = read(trainfile), read(donefile)
+    need(train["status"] == "PASS_FROZEN_TRAINING_SELECTED" and done["status"] == "PASS_FINAL_NC_READBACK"
+         and train["lead"] == done["lead"] == h and train["frozen_science_sha"] == done["frozen_science_sha"],
+         f"Missing or mismatched training and export receipts for {life}")
+    # Original Direct11 may predate the PM code. Verify its own frozen receipt and
+    # the shared data manifest rather than assigning it the new model's fingerprint.
+    if wide or not PM:
+        need(train["frozen_science_sha"] == science_sha, "Current training configuration changed")
+    need(train["data_manifest_sha"] == manifest_sha, "The data manifest differs from training")
+    selected = check_file(train["selected_model"])
+    need(selected == life / "selected_model.pt" and sha(selected) == train["selected_model"]["sha256"],
+         "Changed selected model")
+    need(done["training_receipt_sha256"] == sha(trainfile)
+         and done["selected_model"]["sha256"] == train["selected_model"]["sha256"],
+         "Export did not bind current selected training receipt")
+    pred = FINAL / f"Direct11_PM_{h}hour_predicty.nc" if wide else ORIGINAL_FINAL / f"Direct11_{h}hour_predicty.nc"
+    truth = ORIGINAL_FINAL / f"Direct11_{h}hour_testy.nc"
+    artifacts = {a["role"]: check_file(a) for a in done["artifacts"]}
+    need(artifacts == {"prediction": pred, "truth": truth} and len(done["artifacts"]) == 2
+         and all(len(a["sha256"]) == 64 for a in done["artifacts"]), "Final file identities")
+    rec = dict(training_receipt=identity(trainfile, True), completion_receipt=identity(donefile, True),
+               selected_model=train["selected_model"], selected_epoch=train["selected_epoch"],
+               stop_reason=train["stop_reason"], final_artifacts=done["artifacts"])
+    if PM:
+        rec.update(seed=train["training_seed"], count=train["model_parameter_count"],
+                   truth_sha256=next(a["sha256"] for a in done["artifacts"] if a["role"] == "truth"))
+    return pred, truth, rec
+
+
+def two_stage_record(h, chosen):
+    """Check the residual notebook's receipt and the provenance of its three final fields."""
+    stem = f"DA_TransUNet_{h}_24year_changjiang"
+    receipt = MODEL_DIR / f"{stem}_residual_run.json"
+    run = read(receipt)
+    need(run["forecast_hours"] == h and run["effective_history_steps"] == 11,
+         "TwoStage lead or effective history mismatch")
+    out = dict(twostage_run_receipt=identity(receipt, True), predictions={})
+    for key, suffix in (("baseline", ""), ("residual", "_residual")):
+        checkpoint = MODEL_DIR / f"{stem}{suffix}.pth"
+        digest = run[key + "_sha256"]
+        need(len(digest) == 64 and Path(run[key + "_model"]).name == checkpoint.name,
+             f"Unexpected TwoStage {key} checkpoint")
+        # Prediction-only archives can omit the weights but must supply the run receipt.
+        if checkpoint.exists():
+            need(sha(checkpoint) == digest, f"Changed TwoStage {key} checkpoint")
+    for comp in "uvw":
+        path = chosen["twostage", comp]
+        need(path.name in {Path(name).name for name in run["outputs"]}, "Unlisted TwoStage prediction")
+        out["predictions"][comp] = identity(path)
+    return out
+
+
 def source_contract():
     from direct11_common import frozen
     from direct11_data import Data
     cfg, science = frozen()
     science_sha = cfg["frozen_science_sha"]
-    manifest = read(ROOT/"provenance/DATA_MANIFEST.json")
+    manifest_path = DATA_ROOT/"provenance/DATA_MANIFEST.json"
+    manifest = read(manifest_path)
+    manifest_sha = sha(manifest_path)
     for rec in manifest["sources"]+manifest["products"]:
         check_file(rec)
-    indexfile = ROOT/"provenance/direct11_indices.npz"
+    indexfile = DATA_ROOT/"provenance/direct11_indices.npz"
     with np.load(indexfile, allow_pickle=False) as z:
         axes = {k:z[k] for k in ("latitude","longitude","level","raw_time_ns","common_test_target_idx")}
         axes["test"] = [z[f"h{h}_test_target_idx"] for h in range(1,7)]
@@ -190,39 +254,39 @@ def source_contract():
     np.testing.assert_array_equal(axes["level"], LEVELS)
     results = FINAL.parent
     records, paths = [], []
+    if PM:
+        from direct11_model import DIRECT11_PARAMETERS, PM_PARAMETERS
     for h in range(1,7):
-        life = ROOT/"instances"/f"lead_{h}"
-        trainfile = life/"TRAINING_COMPLETION.json"
-        donefile = life/"COMPLETION.json"
-        train, done = read(trainfile), read(donefile)
-        need(train["status"]=="PASS_FROZEN_TRAINING_SELECTED" and done["status"]=="PASS_FINAL_NC_READBACK"
-             and train["lead"]==done["lead"]==h and train["frozen_science_sha"]==done["frozen_science_sha"]==science_sha,
-             "Final model/NC acceptance missing")
-        selected=check_file(train["selected_model"])
-        need(sha(selected)==train["selected_model"]["sha256"],"Changed selected model")
-        need(done["training_receipt_sha256"]==sha(trainfile) and done["selected_model"]["sha256"]==train["selected_model"]["sha256"],"Export did not bind current selected training receipt")
-        expected = {FINAL/f"Direct11_{h}hour_{kind}.nc" for kind in ("predicty","testy")}
-        finals = {check_file(r) for r in done["artifacts"]}
-        need(expected==finals and all(len(r["sha256"])==64 for r in done["artifacts"]), "Final file identities")
         chosen = {}
+        chosen["direct11"], chosen["truth"], original = direct_record(h, False, science_sha, manifest_sha)
+        historical = (("twostage", "residual"),) if PM else (("stage1_aux", "all"), ("twostage", "residual"))
         source_ids = []
         for comp in "uvw":
-            for role,suffix in (("stage1_aux","all"),("twostage","residual")):
+            for role, suffix in historical:
                 path=results/f"da_transunet_predicty_{comp}_{h}_24year_changjiang_{suffix}.nc"
                 if not path.is_file(): raise FileNotFoundError(path)
                 chosen[role,comp]=path; source_ids.append(identity(path))
-        chosen["direct11"] = FINAL/f"Direct11_{h}hour_predicty.nc"
-        chosen["truth"] = FINAL/f"Direct11_{h}hour_testy.nc"
-        records.append(dict(lead=h,training_receipt=identity(trainfile,True),
-                            completion_receipt=identity(donefile,True),selected_model=train["selected_model"],
-                            selected_epoch=train["selected_epoch"],stop_reason=train["stop_reason"],
-                            final_artifacts=done["artifacts"],historical_prediction_inputs=source_ids))
+        if PM:
+            chosen["pm"], truth, wide = direct_record(h, True, science_sha, manifest_sha)
+            need(truth == chosen["truth"] and original["truth_sha256"] == wide["truth_sha256"],
+                 "Direct11 and Direct11_PM must share the same verified truth")
+            need(original["seed"] == wide["seed"] == science["seeds"][str(h)]["training_seed"],
+                 "Single-stage training seed mismatch")
+            need((original["count"], wide["count"]) == (DIRECT11_PARAMETERS, PM_PARAMETERS),
+                 "Unexpected single-stage parameter counts")
+            records.append(dict(lead=h, Direct11=original, Direct11_PM=wide, TwoStage=two_stage_record(h, chosen)))
+        else:
+            records.append(dict(lead=h, **original, historical_prediction_inputs=source_ids))
         paths.append(chosen)
     contract=dict(schema=1,code=identity(__file__,True),
-                  data_manifest=identity(ROOT/"provenance/DATA_MANIFEST.json",True),
+                  data_manifest=identity(manifest_path,True),
                   science_sha256=science_sha,records=records,block_hours=BLOCK,replicates=NREP,seed=SEED_BASE+BLOCK,
                   signed_pairs=[f"{MODELS[c]}_vs_{MODELS[b]}" for c,b in PAIRS],
                   methods="All 18 predictions and raw truth jointly finite per target and cell; common metric-specific finite spatial mask across all models and leads; full common truth range fixed for point estimate and all resamples; no mixed-component averaging.")
+    if PM:
+        contract.update(schema=2, models=list(MODELS),
+                        model_config=identity(ROOT/"config/model_config.json", True),
+                        parameter_match=identity(ROOT/"config/parameter_match.json", True))
     return axes, paths, contract, Data(1)
 
 
@@ -238,7 +302,12 @@ def sources(stack, axes, paths):
     for h, paths_h in enumerate(paths,1):
         native = times[axes["test"][h-1]]
         bsha = None
-        training=read(ROOT/"instances"/f"lead_{h}"/"TRAINING_COMPLETION.json")
+        issue = times[axes["issue"][h-1]]
+        np.testing.assert_array_equal(native, issue + h * HOUR_NS)
+        if PM:
+            run = read(MODEL_DIR / f"DA_TransUNet_{h}_24year_changjiang_residual_run.json")
+            export = read(ORIGINAL_ROOT/"instances"/f"lead_{h}"/"COMPLETION.json")
+            truth_sha = next(a["sha256"] for a in export["artifacts"] if a["role"] == "truth")
         windows = {}
         for name, path in paths_h.items():
             d=stack.enter_context(nc.Dataset(path,'r'))
@@ -256,11 +325,31 @@ def sources(stack, axes, paths):
                 source_sha=str(d.source_model_sha256)
                 if bsha is None: bsha=source_sha
                 need(bool(source_sha) and source_sha==bsha and d.stage==("baseline_all" if role=="stage1_aux" else "residual_corrected_test"),"Historical model mismatch")
+                if PM:
+                    need(d.forecast_hours == h and source_sha == run["baseline_sha256"]
+                         and d.residual_model == run["residual_model"]
+                         and d.prediction_definition == "baseline_prediction + inverse_standardized_residual_prediction",
+                         "Expected the final corrected TwoStage forecast")
+                    if comp == "w":
+                        need("-0.1 * ERA5 omega" in d.vertical_velocity_note, "Unexpected TwoStage omega units")
                 var = d["predicty_"+comp]
                 variables=[var]
             else:
+                root = ROOT if name == "pm" else ORIGINAL_ROOT
+                trainfile = root/"instances"/f"lead_{h}"/"TRAINING_COMPLETION.json"
+                training = read(trainfile)
+                if PM:
+                    need(d.training_receipt_sha256 == sha(trainfile)
+                         and d.frozen_science_sha == training["frozen_science_sha"]
+                         and d.data_manifest_sha256 == training["data_manifest_sha"]
+                         and d.output_role == ("truth" if name == "truth" else "prediction"),
+                         "Wrong single-stage training or export provenance")
+                    if name == "pm":
+                        need(d.model_name == MODEL_NAME and d.reused_truth_sha256 == truth_sha
+                             and d.model_config_sha256 == training["model_config_sha256"] == sha(ROOT/"config/model_config.json"),
+                             "Direct11_PM configuration or reference mismatch")
                 need(d.selected_model_sha256==training["selected_model"]["sha256"] and float(d.downstream_w_scale)==1., "Export/selected model or omega convention mismatch")
-                np.testing.assert_array_equal(ns_time(d["forecast_reference_time"]),times[axes["issue"][h-1]])
+                np.testing.assert_array_equal(ns_time(d["forecast_reference_time"]),issue)
                 lead_value = getattr(d,"lead_hours",None)
                 if lead_value is None:
                     need("forecast_period" in d.variables, "Missing forecast period")
@@ -279,14 +368,14 @@ def load_chunk(entries, data, common_idx, lo, hi):
     truth = data.physical_truth(common_idx[lo:hi]-1)
     predictions=[]
     for e in entries:
-        for role in ("stage1_aux","direct11","twostage"):
-            if role=="direct11":
+        var,origin=e["truth"]
+        for i,v in enumerate(var):
+            a=values(v,lo+origin,hi+origin)
+            np.testing.assert_array_equal(a,truth[:,i*3:i*3+3])
+        for role in ROLES:
+            if role in ("direct11", "pm"):
                 var,origin=e[role]
                 pred=np.concatenate([values(v,lo+origin,hi+origin) for v in var],axis=1)
-                var,origin=e["truth"]
-                for i,v in enumerate(var):
-                    a=values(v,lo+origin,hi+origin)
-                    np.testing.assert_array_equal(a,truth[:,i*3:i*3+3])
             else:
                 fields=[]
                 for c in "uvw":
@@ -295,6 +384,8 @@ def load_chunk(entries, data, common_idx, lo, hi):
                     if c=="w":vals *= -10.
                     fields.append(vals)
                 pred=np.concatenate(fields,axis=1)
+            if PM:
+                need(np.isfinite(pred).all(), f"Nonfinite prediction in {role} rows {lo}:{hi}")
             predictions.append(pred)
     return truth,predictions
 
@@ -485,8 +576,8 @@ def write_results(axes,blocks,weights,contract_sha):
     lat,lon=axes["latitude"],axes["longitude"]
     times=axes["raw_time_ns"][axes["common_test_target_idx"]]
     means=np.empty((NREP+1,6,3,4,3,3))
-    nc_path=WORK/"Direct11_comparison_metrics.nc"
-    csv_path=WORK/"Direct11_comparison_summary.csv"
+    nc_path, csv_path = NC_PATH, CSV_PATH
+    nc_path.parent.mkdir(parents=True, exist_ok=True)
     build=WORK/(nc_path.name+"."+uuid.uuid4().hex+".pending")
     with nc.Dataset(build,"w",format="NETCDF4") as d:
         dimensions=dict(lead=6,model=3,metric=4,component=3,level=3,latitude=len(lat),longitude=len(lon),

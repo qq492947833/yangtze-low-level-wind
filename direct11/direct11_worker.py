@@ -1,4 +1,4 @@
-"""Direct11 one-lead worker: frozen chronological training with transactional resume."""
+"""Direct11 / Direct11_PM one-lead worker: frozen chronological training with transactional resume."""
 from direct11_common import *
 import time
 import argparse, gc, math, random, time, traceback
@@ -96,6 +96,8 @@ def train(lead,physical_gpu):
     micro=int(os.environ.get('DIRECT11_MICROBATCH','128'))
     if not 1<=micro<=500:raise ValueError("DIRECT11_MICROBATCH must be in [1,500]")
     seed=int(science['seeds'][str(lead)]['training_seed'])
+    if PM and seed != 25:
+        raise ValueError('Direct11_PM uses training seed 25 for all leads')
     with lock(d/'training_state_writer.lock'):
         identity_record=worker_identity(lead,physical_gpu,device,fingerprint)
         atomic(d/'worker_identity.json',identity_record)
@@ -148,7 +150,9 @@ def train(lead,physical_gpu):
         selected=save_torch(d/'selected_model.pt',model.state_dict())
         selected_epoch=s['best_epoch'] if stopped else s['epoch']
         selected_val=s['best_loss'] if stopped else s['history'][-1]['validation_mse_equal_logical_batches']
-        trained=dict(status='PASS_FROZEN_TRAINING_SELECTED',lead=lead,frozen_science_sha=fingerprint,task_id=cfg['task_id'],training_seed=seed,historical_seed_matching=science['seeds'][str(lead)]['historical_match'],selected_model=selected,selected_epoch=selected_epoch,selected_validation_mse=selected_val,stop_reason='early_stopping_best_validation' if stopped else 'epoch_cap_original_last_weight_rule',best_model=best,best_epoch=s['best_epoch'],best_validation_mse=s['best_loss'],completed_epochs=s['epoch'],global_step=s['global_step'],effective_batch=500,final_microbatch=s['microbatch'],training_started_utc=s['started_utc'],training_finished_utc=stamp(),elapsed_training_seconds=s['elapsed_training_seconds'],gpu_history=s['gpu_history'],early_stop_counter=s['bad_epochs'],sample_counts={k:len(v) for k,v in data.splits.items()},training_only=True,test_used_for_selection=False,model_parameter_count=sum(p.numel() for p in model.parameters()),initial_model=s['initial_model'],checkpoint=read(d/'reliable_checkpoint.json'),data_manifest_sha=sha(ROOT/'provenance/DATA_MANIFEST.json'))
+        trained=dict(status='PASS_FROZEN_TRAINING_SELECTED',lead=lead,frozen_science_sha=fingerprint,task_id=cfg['task_id'],training_seed=seed,historical_seed_matching=science['seeds'][str(lead)]['historical_match'],selected_model=selected,selected_epoch=selected_epoch,selected_validation_mse=selected_val,stop_reason='early_stopping_best_validation' if stopped else 'epoch_cap_original_last_weight_rule',best_model=best,best_epoch=s['best_epoch'],best_validation_mse=s['best_loss'],completed_epochs=s['epoch'],global_step=s['global_step'],effective_batch=500,final_microbatch=s['microbatch'],training_started_utc=s['started_utc'],training_finished_utc=stamp(),elapsed_training_seconds=s['elapsed_training_seconds'],gpu_history=s['gpu_history'],early_stop_counter=s['bad_epochs'],sample_counts={k:len(v) for k,v in data.splits.items()},training_only=True,test_used_for_selection=False,model_parameter_count=sum(p.numel() for p in model.parameters()),initial_model=s['initial_model'],checkpoint=read(d/'reliable_checkpoint.json'),data_manifest_sha=sha(DATA_ROOT/'provenance/DATA_MANIFEST.json'))
+        if PM:
+            trained.update(model_name=MODEL_NAME,model_config_sha256=sha(ROOT/'config/model_config.json'))
         atomic(receipt,trained);print(json.dumps(dict(status=trained['status'],lead=lead,best_epoch=s['best_epoch'])),flush=True)
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
